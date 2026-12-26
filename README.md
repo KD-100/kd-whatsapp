@@ -18,6 +18,10 @@ The background connection is a beta. It has been tested up to WhatsApp's QR code
 
 An extension is a program that runs with your own rights, so read it before you add it.
 
+In a KDCode that can install from GitHub, open Settings > Extensions > Add extension, enter `https://github.com/KD-100/kd-whatsapp`, press Look up and then Install. It starts switched off: switch it on, read the warning on its page, accept it and add an account.
+
+In an older KDCode:
+
 1. Get the folder:
    ```
    git clone https://github.com/KD-100/kd-whatsapp
@@ -27,7 +31,7 @@ An extension is a program that runs with your own rights, so read it before you 
 
 The first start downloads the program for your computer from this repository's releases, about 30 MB, and checks it against the SHA-256 in `release.txt`. There are programs for Macs and for Linux. To build it yourself instead, install [Rust](https://rustup.rs) and run `cargo build --release` in the folder.
 
-To update, run `git pull` in the folder and press Restart on the extension's page.
+To update, use Check for updates on the extension's page, or run `git pull` in the folder and press Restart on the extension's page.
 
 ## The two ways to use it
 
@@ -69,7 +73,7 @@ Limits that no setting removes:
 
 ## What is stored
 
-Everything is in `~/Library/Application Support/kd-whatsapp` on a Mac and `~/.local/share/kd-whatsapp` on Linux, in files only your user can open. Messages are deleted after 30 days unless you choose another time. Disappearing messages disappear here too, and view-once messages are never stored. Removing an account deletes all of it and signs the device out.
+Everything is in `~/Library/Application Support/kd-whatsapp` on a Mac and `~/.local/share/kd-whatsapp` on Linux, in files only your user can open. Messages are deleted after 30 days unless you choose another time. Disappearing messages disappear here too, and view-once messages are never stored. Removing an account deletes all of it and signs the device out. Removing the extension doesn't, so remove your accounts first.
 
 The extension talks to WhatsApp, and to GitHub for its own download. It has no other servers and collects nothing.
 

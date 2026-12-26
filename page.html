@@ -234,6 +234,7 @@ const RISKS = [
   "Messages and sign-in keys are stored on this computer without encryption. Anyone who can read your files may be able to read them.",
 ];
 function adding() {
+  let wanted = false;
   const label = el("input", { className: "field grow", maxLength: 40, placeholder: "Personal", "aria-label": "Name for the account" });
   const agree = el("input", { type: "checkbox" });
   const button = el("button", { type: "button", className: "main", textContent: "Add account", disabled: true });
@@ -241,7 +242,7 @@ function adding() {
   agree.addEventListener("change", () => { button.disabled = !agree.checked; });
   button.addEventListener("click", async () => {
     if (await act("add", { label: label.value.trim() || label.placeholder, accepted: state.terms }) !== null) {
-      label.value = ""; agree.checked = false; form.hidden = true; more.hidden = false;
+      label.value = ""; agree.checked = false; wanted = false;
     }
     button.disabled = !agree.checked;
     show();
@@ -252,13 +253,12 @@ function adding() {
       el("ul", {}, RISKS.map((r) => el("li", { textContent: r }))),
       el("label", { className: "check" }, agree, el("span", { textContent: "I understand, and I take this risk for my number." }))),
     el("div", { className: "line" }, label, button));
-  const more = el("button", { type: "button", textContent: "Add another account", onclick: () => { form.hidden = false; more.hidden = true; } });
+  const more = el("button", { type: "button", textContent: "Add another account", onclick: () => { wanted = true; showAdding(); } });
   $("add").append(form, el("div", { className: "line" }, more));
   return () => {
     const any = state.accounts.length > 0;
-    if (!any) form.hidden = false;
-    else if (!agree.checked && !label.value && document.activeElement !== label && !more.hidden) form.hidden = true;
-    more.hidden = !any || !form.hidden;
+    form.hidden = any && !wanted;
+    more.hidden = !any || wanted;
   };
 }
 let showAdding;
