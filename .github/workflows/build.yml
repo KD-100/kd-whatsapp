@@ -1,0 +1,56 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Changes to main are tested on two systems. A tag builds for all.
+    strategy:
+      matrix:
+        include:
+          - { target: macos-arm64, os: macos-latest, triple: aarch64-apple-darwin }
+          - { target: linux-x64, os: ubuntu-22.04, triple: x86_64-unknown-linux-gnu }
+          - { target: macos-x64, os: macos-latest, triple: x86_64-apple-darwin, release: true }
+          - { target: linux-arm64, os: ubuntu-22.04-arm, triple: aarch64-unknown-linux-gnu, release: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.triple }} && rustup default stable
+      - if: ${{ !matrix.release }}
+        run: cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          cargo build --release --locked --target ${{ matrix.triple }}
+          cp target/${{ matrix.triple }}/release/kd-whatsapp kd-whatsapp-${{ matrix.target }}
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: kd-whatsapp-${{ matrix.target }}
+          path: kd-whatsapp-${{ matrix.target }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd out
+          echo "version ${TAG#v}" > release.txt
+          sha256sum kd-whatsapp-* | awk '{ sub("kd-whatsapp-", "", $2); print $2, $1 }' >> release.txt
+          cat release.txt
+          gh release create "$TAG" --prerelease --title "$TAG (beta)" --notes "Unofficial and at your own risk. Read the README first." kd-whatsapp-* release.txt

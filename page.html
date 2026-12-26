@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>WhatsApp</title>
+<style>
+  /* Sizes, radii and control shapes follow KDCode's own buttons, inputs and menus. */
+  :root {
+    --control: var(--control-radius, 8px);
+    --hover: color-mix(in srgb, var(--foreground) 6%, transparent);
+    --line: color-mix(in srgb, var(--border) 75%, transparent);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { background: var(--background); color: var(--foreground); font: 13px/1.5 var(--font-sans, system-ui, sans-serif); -webkit-font-smoothing: antialiased; accent-color: var(--primary); }
+  body.settings { background: transparent; }
+  button, input, textarea, select { font: inherit; color: inherit; margin: 0; }
+  h2, h3, p, ul { margin: 0; padding: 0; }
+  h2 { font-size: 14px; font-weight: 600; }
+  h3 { font-size: 13px; font-weight: 600; }
+  [hidden] { display: none !important; }
+  button { height: 28px; padding: 0 10px; border: 1px solid var(--input, var(--border)); border-radius: var(--control); background: var(--popover, var(--card)); font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color .12s; }
+  button:hover:not(:disabled) { background: color-mix(in srgb, var(--foreground) 6%, var(--popover, var(--card))); }
+  button:disabled { opacity: .55; cursor: default; }
+  button.main { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+  button.main:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 90%, var(--background)); }
+  button.quiet { background: none; border-color: transparent; }
+  button.quiet:hover:not(:disabled) { background: var(--hover); }
+  button.danger { color: var(--destructive-foreground); }
+  :focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+  .field { width: 100%; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--input, var(--border)); border-radius: var(--control); background: var(--background); }
+  textarea.field { height: auto; min-height: 64px; padding: 7px 10px; resize: vertical; field-sizing: content; max-height: 320px; }
+  .soft { color: var(--muted-foreground); }
+  .line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 0; }
+  .words { white-space: pre-wrap; overflow-wrap: anywhere; }
+  [role=alert] { color: var(--destructive-foreground); overflow-wrap: anywhere; }
+  .beta { padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, var(--primary) 14%, transparent); font-size: 11px; font-weight: 500; line-height: 18px; }
+
+  #app { display: grid; gap: 24px; max-width: 680px; margin: 0 auto; padding: 20px 16px 32px; }
+  .settings #app { max-width: none; padding: 2px; }
+  section { display: grid; gap: 10px; min-width: 0; }
+  section > div { display: grid; gap: 10px; min-width: 0; }
+  .item { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: calc(var(--control) + 3px); }
+  .warn { display: grid; gap: 8px; padding: 12px; border-radius: calc(var(--control) + 3px); background: color-mix(in srgb, var(--destructive, #d33) 10%, transparent); }
+  .warn ul { display: grid; gap: 5px; padding-left: 18px; }
+  .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 500; }
+  .check input { margin-top: 3px; }
+  .set { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 220px); gap: 4px 16px; align-items: center; }
+  .set small { display: block; font-size: 12px; color: var(--muted-foreground); }
+  @media (max-width: 460px) { .set { grid-template-columns: minmax(0, 1fr); } }
+  .qr { width: 232px; height: 232px; padding: 8px; border-radius: var(--control); background: #fff; }
+  .code { font: 600 22px/1.4 var(--font-mono, monospace); letter-spacing: .12em; }
+  .quote { padding-left: 10px; border-left: 2px solid var(--line); color: var(--muted-foreground); }
+  .chats { max-height: 240px; overflow-y: auto; display: grid; gap: 2px; }
+  .chats label { display: flex; gap: 8px; align-items: center; padding: 3px 0; }
+</style>
+</head>
+<body>
+<main id="app">
+  <p id="trouble" role="alert" hidden></p>
+  <p id="word" role="status" hidden></p>
+  <section id="outgoing" hidden><h2>Sending</h2><div></div></section>
+  <section id="drafts" hidden><h2>Drafts from agents</h2><div></div></section>
+  <section id="accounts" hidden><h2>Accounts</h2><div></div></section>
+  <section id="add"></section>
+  <p class="soft" id="foot"></p>
+</main>
+<script>
+"use strict";
+const kd = window.kdcode;
+const settings = kd.view === "settings";
+document.body.classList.toggle("settings", settings);
+const $ = (id) => document.getElementById(id);
+
+/* Text always goes in as text: names and messages are other people's. */
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node) node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+let wordTimer;
+function say(text, bad) {
+  const at = $(bad ? "trouble" : "word");
+  at.textContent = text;
+  at.hidden = !text;
+  if (!bad) {
+    clearTimeout(wordTimer);
+    wordTimer = setTimeout(() => { at.hidden = true; }, 12000);
+  }
+}
+async function act(what, args, button) {
+  if (button) button.disabled = true;
+  try {
+    say("", true);
+    const answer = await kd.call("tab_act", { do: what, ...args });
+    if (typeof answer === "string" && answer !== "ok" && what !== "add") say(answer);
+    return answer;
+  } catch (e) {
+    say(e.message || String(e), true);
+    return null;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+/* KDCode's frame has no forms, so Enter is ours to handle. */
+const enter = (button) => (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); button.click(); } };
+/* Asks once more in the button itself. */
+function sure(label, question, run) {
+  let armed = false;
+  const button = el("button", { type: "button", className: "quiet danger", textContent: label });
+  button.addEventListener("click", () => {
+    if (armed) return run(button);
+    armed = true;
+    button.textContent = question;
+    setTimeout(() => { armed = false; button.textContent = label; }, 5000);
+  });
+  return button;
+}
+
+/* Keeps what is there as long as it says the same, so nothing jumps or loses
+   what the user is typing. */
+function keep(box, items, build) {
+  const old = new Map([...box.children].map((n) => [n.dataset.key, n]));
+  const nodes = items.map((item) => {
+    const key = JSON.stringify(item);
+    const node = old.get(key) || build(item);
+    node.dataset.key = key;
+    return node;
+  });
+  if (nodes.length !== box.children.length || nodes.some((n, i) => n !== box.children[i])) box.replaceChildren(...nodes);
+  box.parentElement.hidden = !items.length;
+}
+
+let state;
+const nameOf = (id) => state.accounts.length > 1 ? (state.accounts.find((a) => a.id === id) || {}).label : null;
+
+const STATES = { waiting: "Sending in a few seconds", sending: "Sending", sent: "Sent", stopped: "Stopped", failed: "Not sent", unsure: "Unclear whether it was sent. Look on your phone." };
+function outgoing(o) {
+  return el("div", { className: "item" },
+    el("div", { className: "line" },
+      el("div", { className: "grow" }, el("h3", { textContent: "To " + o.to }), el("div", { className: "soft", textContent: STATES[o.state] })),
+      o.state === "waiting" && el("button", { type: "button", textContent: "Stop", onclick: (e) => act("stop", { id: o.id }, e.target) })),
+    el("div", { className: "words", textContent: o.text }),
+    o.problem && el("div", { role: "alert", textContent: o.problem }));
+}
+
+function draft(d) {
+  const text = el("textarea", { className: "field", value: d.text, "aria-label": "Message to " + d.to });
+  const about = [d.number !== d.to && d.number, nameOf(d.account) && "from " + nameOf(d.account), d.made].filter(Boolean).join(", ");
+  return el("div", { className: "item" },
+    el("div", {}, el("h3", { textContent: "To " + d.to }), el("div", { className: "soft", textContent: about })),
+    d.first && el("div", { role: "alert", textContent: "You haven't written with this person yet. Check that the number is right." }),
+    d.quote && el("div", { className: "quote words", textContent: d.quote }),
+    d.file && el("div", { textContent: "With the file " + d.file }),
+    text,
+    el("div", { className: "line" },
+      el("button", { type: "button", className: "main", textContent: "Send", onclick: (e) => act("send_draft", { id: d.id, text: text.value }, e.target) }),
+      sure("Discard", "Discard this draft?", (b) => act("discard_draft", { id: d.id }, b))));
+}
+
+const CHOICES = [
+  ["background", "Background connection", "Gets and sends messages without a window.", { asked: "When an agent asks", always: "Always while KDCode runs", off: "Off" }],
+  ["access", "Agents may", "What agents read goes to their AI provider.", { none: "Do nothing", read: "Read", draft: "Read and draft", send: "Read and send" }],
+  ["notify", "Notifications", "Says who wrote, not what. Needs the connection to be on always.", { off: "Off", direct: "Direct messages", all: "Direct messages and groups" }],
+  ["keep_days", "Keep messages on this computer", "Older ones are deleted here, not in WhatsApp.", { 1: "1 day", 7: "7 days", 30: "30 days", 365: "1 year", 0: "Until I remove the account" }],
+];
+
+function linking(a) {
+  const l = a.linking;
+  if (l && !l.problem) {
+    const shown = l.code
+      ? [el("div", { className: "code", textContent: l.code }), el("p", { textContent: "On your phone, open WhatsApp, then Linked devices, Link a device, Link with phone number instead, and enter this code." })]
+      : l.qr
+        ? [el("img", { className: "qr", src: l.qr, alt: "QR code to link WhatsApp" }), el("p", { textContent: "On your phone, open WhatsApp, then Linked devices, Link a device, and scan this code. It changes every so often." })]
+        : [el("p", { className: "soft", textContent: "Getting a code from WhatsApp" })];
+    return el("div", { className: "item" }, shown, el("div", { className: "line" }, el("button", { type: "button", textContent: "Cancel", onclick: (e) => act("cancel_link", { account: a.id }, e.target) })));
+  }
+  const phone = el("input", { className: "field grow", type: "tel", placeholder: "+1 555 000 1234", "aria-label": "Phone number with country code" });
+  const byPhone = el("button", { type: "button", textContent: "Use a phone number", onclick: (e) => { if (phone.value.trim()) act("link", { account: a.id, phone: phone.value }, e.target); } });
+  phone.addEventListener("keydown", enter(byPhone));
+  return el("div", { className: "item" },
+    l && l.problem && el("div", { role: "alert", textContent: l.problem }),
+    el("p", { textContent: "Link it for messages without a window. WhatsApp Web in its own window works without this." }),
+    el("div", { className: "line" }, el("button", { type: "button", className: "main", textContent: "Show QR code", onclick: (e) => act("link", { account: a.id }, e.target) })),
+    el("div", { className: "line" }, phone, byPhone));
+}
+
+function hiding(a) {
+  const box = el("div", { className: "chats" });
+  const find = el("input", { className: "field", type: "search", placeholder: "Find a chat", "aria-label": "Find a chat" });
+  let chats = [];
+  const draw = () => box.replaceChildren(...chats
+    .filter((c) => c.name.toLowerCase().includes(find.value.trim().toLowerCase()))
+    .sort((x, y) => y.hidden - x.hidden).slice(0, 100)
+    .map((c) => el("label", {}, el("input", { type: "checkbox", checked: c.hidden, onchange: (e) => { c.hidden = e.target.checked; act("hide", { account: a.id, chat: c.jid, hidden: c.hidden }); } }), el("span", { textContent: c.name }))));
+  find.addEventListener("input", draw);
+  const details = el("details", {}, el("summary", { textContent: "Chats agents can't see" }), el("div", { className: "item" }, find, box));
+  details.addEventListener("toggle", async () => {
+    if (!details.open) return;
+    try { chats = (await kd.call("tab", { chats: a.id })).chats; draw(); } catch (e) { say(e.message, true); }
+  });
+  return details;
+}
+
+function account(a) {
+  const how = !a.linked ? "Not linked" : a.connected ? "Connected" : a.background === "off" ? "Background connection off" : a.background === "always" ? "Connecting" : "Connects when needed";
+  const open = state.window && el("button", { type: "button", textContent: "Open WhatsApp Web", onclick: (e) => act("window", { account: a.id }, e.target) });
+  return el("div", { className: "item" },
+    el("div", { className: "line" },
+      el("div", { className: "grow" }, el("h3", { textContent: a.label }), el("div", { className: "soft", textContent: [a.phone, how].filter(Boolean).join(", ") })), open),
+    a.problem && el("div", { role: "alert", textContent: a.problem }),
+    !a.linked && linking(a),
+    settings && CHOICES.map(([key, label, about, options]) => {
+      const select = el("select", { className: "field", "aria-label": label }, Object.entries(options).map(([value, text]) => el("option", { value, textContent: text })));
+      select.value = a[key];
+      select.addEventListener("change", async () => { if (await act("set", { account: a.id, key, value: select.value }) === null) select.value = a[key]; });
+      return el("div", { className: "set" }, el("div", {}, el("span", { textContent: label + " " }), key === "background" && el("span", { className: "beta", textContent: "Beta" }), el("small", { textContent: about })), select);
+    }),
+    settings && hiding(a),
+    settings && el("div", { className: "line" }, el("span", { className: "soft grow", textContent: "Risk accepted " + a.accepted }),
+      sure("Remove account", "Sign out and delete its messages here?", (b) => act("remove", { account: a.id }, b))));
+}
+
+const RISKS = [
+  "WhatsApp may warn, suspend or permanently ban your number. Nobody here can undo that. Don't use a number you can't afford to lose.",
+  "Messages an agent reads are sent to its AI provider, including what other people wrote to you.",
+  "Agents make mistakes. If you let them send, they send as you.",
+  "Messages and sign-in keys are stored on this computer without encryption. Anyone who can read your files may be able to read them.",
+];
+function adding() {
+  const label = el("input", { className: "field grow", maxLength: 40, placeholder: "Personal", "aria-label": "Name for the account" });
+  const agree = el("input", { type: "checkbox" });
+  const button = el("button", { type: "button", className: "main", textContent: "Add account", disabled: true });
+  label.addEventListener("keydown", enter(button));
+  agree.addEventListener("change", () => { button.disabled = !agree.checked; });
+  button.addEventListener("click", async () => {
+    if (await act("add", { label: label.value.trim() || label.placeholder, accepted: state.terms }) !== null) {
+      label.value = ""; agree.checked = false; form.hidden = true; more.hidden = false;
+    }
+    button.disabled = !agree.checked;
+    show();
+  });
+  const form = el("div", { className: "item" },
+    el("div", { className: "warn" }, el("h3", { textContent: "Use this at your own risk" }),
+      el("p", { textContent: "This is an unofficial WhatsApp client. It isn't made, approved or supported by WhatsApp or Meta, and using it breaks WhatsApp's terms." }),
+      el("ul", {}, RISKS.map((r) => el("li", { textContent: r }))),
+      el("label", { className: "check" }, agree, el("span", { textContent: "I understand, and I take this risk for my number." }))),
+    el("div", { className: "line" }, label, button));
+  const more = el("button", { type: "button", textContent: "Add another account", onclick: () => { form.hidden = false; more.hidden = true; } });
+  $("add").append(form, el("div", { className: "line" }, more));
+  return () => {
+    const any = state.accounts.length > 0;
+    if (!any) form.hidden = false;
+    else if (!agree.checked && !label.value && document.activeElement !== label && !more.hidden) form.hidden = true;
+    more.hidden = !any || !form.hidden;
+  };
+}
+let showAdding;
+
+function show() {
+  if (!state) return;
+  keep($("outgoing").lastElementChild, state.outgoing, outgoing);
+  keep($("drafts").lastElementChild, state.drafts, draft);
+  keep($("accounts").lastElementChild, state.accounts, account);
+  showAdding = showAdding || adding();
+  showAdding();
+  $("foot").textContent = `Version ${state.version}, beta. Not affiliated with WhatsApp or Meta.`;
+}
+
+let failing = false;
+async function follow() {
+  for (;;) {
+    try {
+      state = await kd.call("tab", state && !failing ? { rev: state.rev } : {});
+      if (failing) say("", true);
+      failing = false;
+      show();
+    } catch (e) {
+      failing = true;
+      say(e.message || String(e), true);
+      await new Promise((r) => setTimeout(r, 4000));
+    }
+  }
+}
+follow();
+</script>
+</body>
+</html>
