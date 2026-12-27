@@ -73,7 +73,7 @@ Limits that no setting removes:
 
 ## What is stored
 
-Everything is in `~/Library/Application Support/kd-whatsapp` on a Mac and `~/.local/share/kd-whatsapp` on Linux, in files only your user can open. Messages are deleted after 30 days unless you choose another time. Disappearing messages disappear here too, and view-once messages are never stored. Removing an account deletes all of it and signs the device out. Removing the extension doesn't, so remove your accounts first.
+Everything is in `~/Library/Application Support/kd-whatsapp` on a Mac and `~/.local/share/kd-whatsapp` on Linux, in files only your user can open. Messages are deleted after 30 days unless you choose another time. Messages and chats you delete or clear on your phone are deleted here too, with their downloaded files, the next time the background connection is on. Clearing a chat also deletes its starred messages here. A reply keeps the words it quotes, as on your phone. Disappearing messages disappear here too, and view-once messages are never stored. Removing an account deletes all of it and signs the device out. Removing the extension doesn't, so remove your accounts first.
 
 The extension talks to WhatsApp, and to GitHub for its own download. It has no other servers and collects nothing.
 

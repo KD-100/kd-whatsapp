@@ -710,6 +710,9 @@ impl EventHandler for Ears {
             | Event::ArchiveUpdate(_)
             | Event::PinUpdate(_)
             | Event::MuteUpdate(_)
+            | Event::DeleteMessageForMeUpdate(_)
+            | Event::ClearChatUpdate(_)
+            | Event::DeleteChatUpdate(_)
             | Event::GroupUpdate(_)
             | Event::Receipt(_) => {
                 let _ = lock(&self.queue).send(event.clone());
@@ -754,10 +757,29 @@ fn keep(inbox: &Inbox, client: &Arc<Client>, runtime: &tokio::runtime::Handle, e
             let until = if u.action.muted == Some(true) { seconds(u.action.mute_end_timestamp.unwrap_or(-1)) } else { 0 };
             store.mark(account, &text(&u.jid), "muted_until", until)
         }
+        Event::DeleteMessageForMeUpdate(u) => store.forget_message(account, &text(&u.chat_jid), &u.message_id),
+        // Which starred messages the phone keeps isn't known here, so they go too.
+        Event::ClearChatUpdate(u) => match covered(u.action.message_range.as_option(), u.action_timestamp.map(|t| t.as_secs()), u.from_full_sync) {
+            Some((until, ids)) => store.empty_chat(account, &text(&u.jid), until, &ids, false),
+            None => Ok(()),
+        },
+        Event::DeleteChatUpdate(u) => match covered(u.action.message_range.as_option(), u.action_timestamp.map(|t| t.as_secs()), u.from_full_sync) {
+            Some((until, ids)) => store.empty_chat(account, &text(&u.jid), until, &ids, true),
+            None => Ok(()),
+        },
         // Read on the phone or in another window.
         Event::Receipt(r) if r.r#type == ReceiptType::ReadSelf && is_chat(&r.source.chat) => store.mark(account, &text(&r.source.chat), "unread", 0),
         _ => Ok(()),
     }
+}
+
+/// Which messages went with a chat: all up to a time, and some by name. Without
+/// a range it is when the chat was emptied; an old event that doesn't say
+/// either is left out, since it could take newer messages with it.
+fn covered(range: Option<&wa::sync_action_value::SyncActionMessageRange>, emptied: Option<i64>, old: bool) -> Option<(i64, Vec<String>)> {
+    let ids = range.iter().flat_map(|r| &r.messages).filter_map(|m| m.key.as_option()?.id.clone()).collect();
+    let last = range.and_then(|r| r.last_message_timestamp).filter(|t| *t > 0).map(seconds);
+    Some((last.or(emptied).or_else(|| (!old).then(now))?, ids))
 }
 
 /// WhatsApp gives some times in milliseconds, and -1 for “always”.
@@ -853,4 +875,23 @@ fn past(store: &Store, account: &str, chat: wa::Conversation) -> Result<()> {
         store.mark(account, &id, "last_ts", last)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wa::sync_action_value::{SyncActionMessage, SyncActionMessageRange};
+
+    #[test]
+    fn an_emptied_chat_says_what_went() {
+        let (mut key, mut named, mut range) = (wa::MessageKey::default(), SyncActionMessage::default(), SyncActionMessageRange::default());
+        key.id = Some("A".into());
+        named.key = key.into();
+        range.last_message_timestamp = Some(1_700_000_000);
+        range.messages.push(named);
+        assert_eq!(covered(Some(&range), Some(5), true), Some((1_700_000_000, vec!["A".to_string()])));
+        assert_eq!(covered(None, Some(5), true), Some((5, vec![])));
+        assert_eq!(covered(None, None, true), None);
+        assert!(covered(None, None, false).is_some_and(|(until, _)| until >= now() - 1));
+    }
 }

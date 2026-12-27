@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS cursors(
 CREATE TABLE IF NOT EXISTS drafts(
   id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, chat TEXT NOT NULL, text TEXT NOT NULL,
   file TEXT NOT NULL DEFAULT '', file_name TEXT NOT NULL DEFAULT '', reply TEXT NOT NULL DEFAULT '', made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gone(
+  account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(account, chat, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS emptied(
+  account TEXT NOT NULL, chat TEXT NOT NULL, until INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(account, chat)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
   text, file, content='messages', content_rowid='seq', tokenize='unicode61 remove_diacritics 2', prefix='2 3');
 CREATE TRIGGER IF NOT EXISTS words_in AFTER INSERT ON messages BEGIN
@@ -358,7 +362,7 @@ impl Store {
     }
     pub fn remove_account(&self, account: &str) -> Result<()> {
         self.write(|tx| {
-            for table in ["messages", "chats", "people", "aliases", "reactions", "cursors", "drafts"] {
+            for table in ["messages", "chats", "people", "aliases", "reactions", "cursors", "drafts", "gone", "emptied"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE account=?"), [account])?;
             }
             tx.execute("DELETE FROM accounts WHERE id=?", [account])?;
@@ -394,6 +398,9 @@ impl Store {
                 (m.sent_to, m.sent_by) = (m.chat.clone(), m.sender.clone());
                 m.chat = canonical(tx, &m.account, &m.chat)?;
                 m.sender = canonical(tx, &m.account, &m.sender)?;
+                if is_gone(tx, &m)? {
+                    continue;
+                }
                 let added = tx
                     .prepare_cached(
                         "INSERT INTO messages(account, chat, id, sender, from_me, ts, kind, text, file, mime, size, quote, live, gone_at, sent_to, sent_by, raw)
@@ -437,7 +444,62 @@ impl Store {
                 params![account, chat, id, sender],
             )?;
             Ok(())
-        })
+        })?;
+        self.wipe(account)
+    }
+    /// The user deleted a message for themselves on another device.
+    pub fn forget_message(&self, account: &str, chat: &str, id: &str) -> Result<()> {
+        self.write(|tx| {
+            let chat = canonical(tx, account, chat)?;
+            tx.execute("INSERT OR REPLACE INTO gone VALUES(?,?,?,?)", params![account, chat, id, now()])?;
+            drop_gone(tx, account, &chat)
+        })?;
+        self.wipe(account)
+    }
+    /// The user cleared or deleted a chat on another device: everything up to
+    /// `until` goes, and the messages in `ids`. What came later stays.
+    pub fn empty_chat(&self, account: &str, chat: &str, until: i64, ids: &[String], deleted: bool) -> Result<()> {
+        self.write(|tx| {
+            let chat = canonical(tx, account, chat)?;
+            for id in ids {
+                tx.execute("INSERT OR REPLACE INTO gone VALUES(?,?,?,?)", params![account, chat, id, now()])?;
+            }
+            tx.execute(
+                "INSERT INTO emptied VALUES(?,?,?,?) ON CONFLICT DO UPDATE SET until=max(until, excluded.until), at=excluded.at",
+                params![account, chat, until, now()],
+            )?;
+            drop_gone(tx, account, &chat)?;
+            let left: i64 = tx.query_row("SELECT count(*) FROM messages WHERE account=? AND chat=?", params![account, chat], |r| r.get(0))?;
+            if left == 0 {
+                tx.execute("UPDATE chats SET unread=0 WHERE account=? AND jid=?", params![account, chat])?;
+                if deleted {
+                    // One hidden from agents stays hidden if it starts again.
+                    tx.execute("DELETE FROM chats WHERE account=? AND jid=? AND hidden=0", params![account, chat])?;
+                }
+            }
+            Ok(())
+        })?;
+        self.wipe(account)
+    }
+    /// Removes what deleted messages leave behind: their downloaded files, and
+    /// their words in the search index and the write-ahead log.
+    fn wipe(&self, account: &str) -> Result<()> {
+        self.sweep_files(account)?;
+        self.db().execute_batch("INSERT INTO words(words) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+    /// Files are named after their message's place in the database.
+    fn sweep_files(&self, account: &str) -> Result<()> {
+        let db = self.db();
+        for file in std::fs::read_dir(self.home.join("media").join(account)).into_iter().flatten().flatten() {
+            let Some(seq) = file.path().file_stem().and_then(|name| name.to_str()?.parse::<i64>().ok()) else { continue };
+            let kept: bool =
+                db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE account=? AND seq=? AND deleted=0)", params![account, seq], |r| r.get(0))?;
+            if !kept {
+                std::fs::remove_file(file.path())?;
+            }
+        }
+        Ok(())
     }
     pub fn react(&self, account: &str, chat: &str, sender: &str, id: &str, emoji: &str) -> Result<()> {
         self.write(|tx| {
@@ -495,8 +557,15 @@ impl Store {
                 gone += tx.execute("DELETE FROM messages WHERE account=? AND ts<?", params![account, now() - days * 86_400])?;
             }
             tx.execute("DELETE FROM reactions WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.account=reactions.account AND m.chat=reactions.chat AND m.id=reactions.id)", [])?;
+            // Long after WhatsApp could still deliver one of them.
+            for table in ["gone", "emptied"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE at<?"), [now() - 90 * 86_400])?;
+            }
             Ok(gone)
         })?;
+        for account in self.accounts()? {
+            self.sweep_files(&account.id)?;
+        }
         for account in self.accounts()?.iter().filter(|a| a.keep_days > 0) {
             let limit = SystemTime::now() - std::time::Duration::from_secs(account.keep_days as u64 * 86_400);
             for file in std::fs::read_dir(self.home.join("media").join(&account.id)).into_iter().flatten().flatten() {
@@ -672,6 +741,32 @@ fn canonical(db: &Connection, account: &str, jid: &str) -> Result<String> {
     Ok(known.unwrap_or_else(|| jid.to_string()))
 }
 
+/// Whether the user deleted this message before it got here. WhatsApp doesn't
+/// keep the two in order.
+fn is_gone(tx: &Transaction, m: &Message) -> Result<bool> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM gone WHERE account=?1 AND chat=?2 AND id=?3)
+                 OR EXISTS(SELECT 1 FROM emptied WHERE account=?1 AND chat=?2 AND until>=?4)",
+        )?
+        .query_row(params![m.account, m.chat, m.id, m.ts], |r| r.get(0))?)
+}
+
+/// Deletes the messages of a chat that the user deleted elsewhere.
+fn drop_gone(tx: &Transaction, account: &str, chat: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM messages WHERE account=?1 AND chat=?2 AND (id IN (SELECT id FROM gone WHERE account=?1 AND chat=?2)
+           OR ts<=(SELECT until FROM emptied WHERE account=?1 AND chat=?2))",
+        params![account, chat],
+    )?;
+    tx.execute(
+        "DELETE FROM reactions WHERE account=?1 AND chat=?2
+           AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.account=?1 AND m.chat=?2 AND m.id=reactions.id)",
+        params![account, chat],
+    )?;
+    Ok(())
+}
+
 fn join(tx: &Transaction, account: &str, lid: &str, pn: &str) -> Result<()> {
     if !lid.ends_with("@lid") || !pn.ends_with("@s.whatsapp.net") {
         return Ok(());
@@ -680,11 +775,18 @@ fn join(tx: &Transaction, account: &str, lid: &str, pn: &str) -> Result<()> {
     if known == 0 {
         return Ok(());
     }
-    for (table, column) in [("messages", "chat"), ("messages", "sender"), ("reactions", "chat"), ("reactions", "sender")] {
+    for (table, column) in [("messages", "chat"), ("messages", "sender"), ("reactions", "chat"), ("reactions", "sender"), ("gone", "chat")] {
         tx.execute(&format!("UPDATE OR IGNORE {table} SET {column}=? WHERE account=? AND {column}=?"), params![pn, account, lid])?;
         // What is left is here twice.
         tx.execute(&format!("DELETE FROM {table} WHERE account=? AND {column}=?"), params![account, lid])?;
     }
+    tx.execute(
+        "INSERT INTO emptied SELECT account, ?1, until, at FROM emptied WHERE account=?2 AND chat=?3
+         ON CONFLICT DO UPDATE SET until=max(until, excluded.until), at=max(at, excluded.at)",
+        params![pn, account, lid],
+    )?;
+    tx.execute("DELETE FROM emptied WHERE account=? AND chat=?", params![account, lid])?;
+    drop_gone(tx, account, pn)?;
     tx.execute("UPDATE drafts SET chat=? WHERE account=? AND chat=?", params![pn, account, lid])?;
     tx.execute(
         "INSERT INTO chats SELECT account, ?1, name, unread, archived, pinned, muted_until, hidden, last_ts, vanish FROM chats WHERE account=?2 AND jid=?3
@@ -770,6 +872,79 @@ mod tests {
         s.delete(&a, "g@g.us", "5@s.whatsapp.net", "1").unwrap();
         let m = s.find(&a, "g@g.us", "1").unwrap().unwrap();
         assert!(m.deleted && m.text.is_empty() && m.raw.is_empty() && find("better") == 0);
+    }
+
+    #[test]
+    fn deleting_on_the_phone_deletes_here() {
+        let (s, a) = store();
+        let (g, t) = ("g@g.us", now());
+        s.add(vec![said(&a, g, "5@s.whatsapp.net", "1", t - 9), said(&a, g, "me", "2", t - 5), said(&a, g, "me", "3", t)]).unwrap();
+        let media = s.home.join("media").join(&a);
+        std::fs::create_dir_all(&media).unwrap();
+        let file = |id: &str| media.join(format!("{}.jpg", s.find(&a, g, id).unwrap().unwrap().seq));
+        let (one, two, three) = (file("1"), file("2"), file("3"));
+        for path in [&one, &two, &three] {
+            std::fs::write(path, "x").unwrap();
+        }
+        s.react(&a, g, "me", "1", "+").unwrap();
+
+        s.forget_message(&a, g, "1").unwrap();
+        assert_eq!(ids(&s.read(&a, g, None, None, 9).unwrap()).len(), 2);
+        assert!(!one.exists() && two.exists());
+        let accounts = [a.clone()];
+        assert_eq!(s.search(&Search { words: "text", accounts: &accounts, limit: 9, ..Search::default() }).unwrap().len(), 2);
+
+        // Clearing keeps the chat and what came later.
+        s.empty_chat(&a, g, t - 5, &[], false).unwrap();
+        assert_eq!(ids(&s.read(&a, g, None, None, 9).unwrap()), ["3"]);
+        assert!(!two.exists() && three.exists());
+        s.empty_chat(&a, g, t - 5, &["3".into()], true).unwrap();
+        assert!(s.chat(&a, g).unwrap().is_none() && !three.exists());
+
+        // Late copies of deleted messages stay out, new ones start the chat again.
+        assert!(s.add(vec![said(&a, g, "me", "1", t - 9), said(&a, g, "me", "3", t)]).unwrap().is_empty());
+        assert_eq!(s.add(vec![said(&a, g, "me", "4", t + 1)]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_deletion_counts_under_both_addresses() {
+        let (s, a) = store();
+        let (lid, pn) = ("9@lid", "5@s.whatsapp.net");
+        s.add(vec![said(&a, pn, pn, "1", now() - 5), said(&a, pn, pn, "2", now() - 5), said(&a, pn, pn, "3", now())]).unwrap();
+        s.forget_message(&a, lid, "3").unwrap();
+        s.empty_chat(&a, lid, now() - 5, &[], true).unwrap();
+        assert_eq!(s.read(&a, pn, None, None, 9).unwrap().len(), 3);
+        s.same_person(&a, &[(lid.into(), pn.into())]).unwrap();
+        assert!(s.read(&a, pn, None, None, 9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hidden_chat_stays_hidden_after_deleting_it() {
+        let (s, a) = store();
+        s.add(vec![said(&a, "g@g.us", "me", "1", now())]).unwrap();
+        s.mark(&a, "g@g.us", "hidden", 1).unwrap();
+        s.empty_chat(&a, "g@g.us", now(), &[], true).unwrap();
+        s.add(vec![said(&a, "g@g.us", "5@s.whatsapp.net", "2", now() + 1)]).unwrap();
+        assert!(s.chat(&a, "g@g.us").unwrap().unwrap().hidden);
+    }
+
+    #[test]
+    fn deleted_messages_leave_no_text() {
+        for how in 0..3 {
+            let (s, a) = store();
+            let mut m = said(&a, "g@g.us", "me", "1", now());
+            m.text = "zanzibarsecret".into();
+            s.add(vec![m]).unwrap();
+            match how {
+                0 => s.forget_message(&a, "g@g.us", "1").unwrap(),
+                1 => s.empty_chat(&a, "g@g.us", now(), &[], false).unwrap(),
+                _ => s.delete(&a, "g@g.us", "me", "1").unwrap(),
+            }
+            for file in std::fs::read_dir(&s.home).unwrap().flatten().filter(|f| f.path().is_file()) {
+                let data = std::fs::read(file.path()).unwrap();
+                assert!(!data.windows(14).any(|w| w == b"zanzibarsecret"), "{how} {:?}", file.path());
+            }
+        }
     }
 
     #[test]
