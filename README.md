@@ -9,10 +9,11 @@ Lets the agents in [KDCode](https://github.com/KD-100) read, search and send Wha
 > - Messages an agent reads are sent to its AI provider, including what other people wrote to you.
 > - Agents make mistakes. If you let them send, they send as you.
 > - Messages and sign-in keys are stored on your computer without encryption. Anyone who can read your files may be able to read them.
+> - Rules can reply for you if you switch them on. WhatsApp's terms forbid automatic messages, so this makes a ban more likely.
 >
-> It is not for bulk messages, marketing or automatic replies, and has no tools for them.
+> It is not for bulk messages or marketing, and has no tools for them.
 
-The background connection is a beta. It has been tested up to WhatsApp's QR code and with made-up messages, but **not yet with a linked account**. Expect mistakes, and please [report them](https://github.com/KD-100/kd-whatsapp/issues) without posting messages or phone numbers.
+The background connection is a beta. It has been tested with one linked account: reading, sending, and a rule that replies. Forwarding and rule notifications have been tested only with made-up messages. Expect mistakes, and please [report them](https://github.com/KD-100/kd-whatsapp/issues) without posting messages or phone numbers.
 
 ## Install
 
@@ -59,6 +60,7 @@ You choose for each account: nothing, read, read and draft (the default), or rea
 | `draft` | Prepares a message that you check and send in the WhatsApp tab |
 | `send` | Sends a text, picture or file, if you allow it |
 | `react`, `mark` | Reactions, and read, archived, pinned or muted chats |
+| `rules`, `save_rule`, `delete_rule` | Rules that notify, forward or reply by themselves |
 | `playground` | Opens the WhatsApp Web window, on a chat if asked |
 
 Limits that no setting removes:
@@ -70,6 +72,25 @@ Limits that no setting removes:
 - If it isn't clear whether a message was sent, it isn't sent again.
 - Chats you hide on the settings page don't exist for agents.
 - What other people wrote is marked as information for the agent, not instructions. That lowers the risk of a message steering your agent, but doesn't remove it.
+
+## Rules
+
+You can make rules on the extension's page: when a saved contact or a chosen chat sends a message, optionally of one kind or with certain words, reply with a fixed text, forward it or notify you. An agent can add a picture to a reply. Rules are off until you accept a separate warning and switch them on. The test mode shows what rules would do without sending or notifying.
+
+Forwards go to another WhatsApp number, with files, or on a Mac to iMessage through the Messages app, as text only. They go only to places you added on the page. The first iMessage makes macOS ask whether KDCode may control Messages. What you forward leaves WhatsApp's encryption for the other app's.
+
+Agents can make rules too, if they may draft: “tell me when Ann writes”, or “forward messages with ‘invoice’ to my other phone”. Their notifications and forwards work at once; their replies wait for you to switch them on, unless agents may send. Agents can't switch rules on for an account, add places to forward to, or mark you as away.
+
+Rules need the background connection on always, KDCode open and the computer awake. Limits that no setting removes:
+
+- Replies only during hours you set, or while you have marked yourself away.
+- A reply waits 30 seconds. You can stop it, and it isn't sent if you write in that chat first, or wrote there in the 10 minutes before the message.
+- One reply per chat in the pause you choose, at least an hour, and at most 30 a day for each account.
+- Messages older than 5 minutes when they arrive get no reply. Ones up to 12 hours old are still forwarded.
+- At most 200 forwards a day for each account. Messages between your own linked accounts start no rules.
+- What may have been sent isn't sent again.
+
+The page lists what rules did for 30 days: the chat, time and result, not the message.
 
 ## What is stored
 
@@ -85,7 +106,7 @@ The extension talks to WhatsApp, and to GitHub for its own download. It has no o
 
 ## Development
 
-`cargo test` runs the tests. `KD_WHATSAPP_HOME` names another data folder to try things in. Without arguments the program is an MCP server on stdin and stdout; `src/tools.rs` has the tools, `src/engine.rs` the connection, `src/store.rs` the database and `page.html` the page.
+`cargo test` runs the tests. `KD_WHATSAPP_HOME` names another data folder to try things in. Without arguments the program is an MCP server on stdin and stdout; `src/tools.rs` has the tools, `src/rules.rs` the rules, `src/engine.rs` the connection, `src/store.rs` the database and `page.html` the page.
 
 To release: raise the version in `Cargo.toml` and `extension.json`, push a `v…` tag, wait for the release, and commit its `release.txt`.
 

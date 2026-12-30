@@ -5,6 +5,7 @@ mod engine;
 mod mcp;
 #[cfg(all(target_os = "macos", feature = "playground"))]
 mod playground;
+mod rules;
 mod store;
 mod tools;
 
@@ -67,7 +68,9 @@ fn serve() -> Result<()> {
     runtime.block_on(async {
         let engine = engine::Engine::new(store);
         engine.start();
-        mcp::serve(tools::App::new(engine)).await;
+        let app = tools::App::new(engine);
+        app.run_rules();
+        mcp::serve(app).await;
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())

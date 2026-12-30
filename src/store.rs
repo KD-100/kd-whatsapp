@@ -1,5 +1,6 @@
 //! What is kept on this computer: accounts and their settings, chats, names and
 //! messages. One SQLite file for all accounts.
+use crate::rules::Rule;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,17 @@ CREATE TABLE IF NOT EXISTS gone(
   account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(account, chat, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS emptied(
   account TEXT NOT NULL, chat TEXT NOT NULL, until INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(account, chat)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS automation(
+  account TEXT PRIMARY KEY, mode TEXT NOT NULL, away INTEGER NOT NULL, accepted INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rules(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS targets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE UNIQUE, address TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(
+  run INTEGER PRIMARY KEY AUTOINCREMENT, rule INTEGER NOT NULL, name TEXT NOT NULL, action TEXT NOT NULL,
+  account TEXT NOT NULL, chat TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'waiting',
+  why TEXT NOT NULL DEFAULT '', UNIQUE(rule, account, chat, id));
+CREATE INDEX IF NOT EXISTS runs_by_time ON runs(account, at);
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
   text, file, content='messages', content_rowid='seq', tokenize='unicode61 remove_diacritics 2', prefix='2 3');
 CREATE TRIGGER IF NOT EXISTS words_in AFTER INSERT ON messages BEGIN
@@ -246,6 +258,37 @@ pub struct Draft {
     pub made: i64,
 }
 
+/// Whether an account's rules run.
+pub struct Automation {
+    /// off, test or on
+    pub mode: String,
+    pub away: bool,
+    /// The version of the warning about replies the user accepted, or 0
+    pub accepted: i64,
+}
+
+/// A place of the user's that messages may be forwarded to.
+#[derive(Clone)]
+pub struct Target {
+    pub id: i64,
+    /// whatsapp or imessage
+    pub kind: String,
+    pub label: String,
+    /// A WhatsApp address, or a phone number or email for iMessage
+    pub address: String,
+}
+
+/// What a rule did about a message. Never holds what was written.
+pub struct Run {
+    pub name: String,
+    pub action: String,
+    pub chat: String,
+    pub at: i64,
+    /// waiting, sent, done, test, skipped, stopped, failed or unsure
+    pub state: String,
+    pub why: String,
+}
+
 #[derive(Default)]
 pub struct Search<'a> {
     pub words: &'a str,
@@ -267,7 +310,7 @@ pub struct Store {
 impl Store {
     pub fn open(home: &Path) -> Result<Self> {
         private_dir(home)?;
-        for folder in ["accounts", "media", "outbox"] {
+        for folder in ["accounts", "media", "outbox", "pictures"] {
             private_dir(&home.join(folder))?;
         }
         let db = Connection::open(home.join("messages.db")).context("can't open the message database")?;
@@ -362,7 +405,7 @@ impl Store {
     }
     pub fn remove_account(&self, account: &str) -> Result<()> {
         self.write(|tx| {
-            for table in ["messages", "chats", "people", "aliases", "reactions", "cursors", "drafts", "gone", "emptied"] {
+            for table in ["messages", "chats", "people", "aliases", "reactions", "cursors", "drafts", "gone", "emptied", "automation", "rules", "runs"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE account=?"), [account])?;
             }
             tx.execute("DELETE FROM accounts WHERE id=?", [account])?;
@@ -370,7 +413,7 @@ impl Store {
         })?;
         // The write-ahead log still has what was just deleted.
         self.db().execute_batch("INSERT INTO words(words) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        self.sweep_pictures()
     }
 
     // ── What arrives ──────────────────────────────────────────────
@@ -469,6 +512,9 @@ impl Store {
                 params![account, chat, until, now()],
             )?;
             drop_gone(tx, account, &chat)?;
+            if deleted {
+                tx.execute("DELETE FROM runs WHERE account=? AND chat=? AND state<>'waiting'", params![account, chat])?;
+            }
             let left: i64 = tx.query_row("SELECT count(*) FROM messages WHERE account=? AND chat=?", params![account, chat], |r| r.get(0))?;
             if left == 0 {
                 tx.execute("UPDATE chats SET unread=0 WHERE account=? AND jid=?", params![account, chat])?;
@@ -557,6 +603,7 @@ impl Store {
                 gone += tx.execute("DELETE FROM messages WHERE account=? AND ts<?", params![account, now() - days * 86_400])?;
             }
             tx.execute("DELETE FROM reactions WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.account=reactions.account AND m.chat=reactions.chat AND m.id=reactions.id)", [])?;
+            tx.execute("DELETE FROM runs WHERE at<?", [now() - 30 * 86_400])?;
             // Long after WhatsApp could still deliver one of them.
             for table in ["gone", "emptied"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE at<?"), [now() - 90 * 86_400])?;
@@ -726,6 +773,174 @@ impl Store {
         })?;
         Ok(draft)
     }
+
+    // ── Rules ─────────────────────────────────────────────────────
+    pub fn automation(&self, account: &str) -> Result<Automation> {
+        let found = self
+            .db()
+            .query_row("SELECT mode, away, accepted FROM automation WHERE account=?", [account], |r| Ok(Automation { mode: r.get(0)?, away: r.get(1)?, accepted: r.get(2)? }))
+            .optional()?;
+        Ok(found.unwrap_or(Automation { mode: "off".into(), away: false, accepted: 0 }))
+    }
+    pub fn set_automation(&self, account: &str, mode: &str, away: bool, accepted: i64) -> Result<()> {
+        if !["off", "test", "on"].contains(&mode) {
+            bail!("Rules can't be “{mode}”");
+        }
+        self.write(|tx| {
+            tx.execute("INSERT OR REPLACE INTO automation(account, mode, away, accepted) VALUES(?,?,?,?)", params![account, mode, away, accepted])?;
+            Ok(())
+        })
+    }
+    pub fn rules(&self, account: &str) -> Result<Vec<Rule>> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT id, body FROM rules WHERE account=? ORDER BY id")?;
+        let rows = query.query_map([account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, body) = row?;
+            Ok(Rule { id, account: account.into(), ..serde_json::from_str(&body)? })
+        })
+        .collect()
+    }
+    /// Adds a rule, or changes the one with its id.
+    pub fn save_rule(&self, rule: &Rule) -> Result<i64> {
+        rule.check()?;
+        if rule.action == "forward" {
+            self.target(rule.forward_to)?;
+        }
+        let body = serde_json::to_string(rule)?;
+        self.write(|tx| {
+            if rule.id == 0 {
+                tx.execute("INSERT INTO rules(account, body) VALUES(?,?)", params![rule.account, body])?;
+                return Ok(tx.last_insert_rowid());
+            } else if tx.execute("UPDATE rules SET body=? WHERE id=? AND account=?", params![body, rule.id, rule.account])? == 0 {
+                bail!("That rule is gone");
+            }
+            Ok(rule.id)
+        })
+    }
+    pub fn targets(&self) -> Result<Vec<Target>> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT id, kind, label, address FROM targets ORDER BY id")?;
+        let rows = query.query_map([], |r| Ok(Target { id: r.get(0)?, kind: r.get(1)?, label: r.get(2)?, address: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn target(&self, id: i64) -> Result<Target> {
+        self.targets()?.into_iter().find(|t| t.id == id).context("That place to forward to is gone")
+    }
+    pub fn add_target(&self, kind: &str, label: &str, address: &str) -> Result<()> {
+        let (label, address) = (label.trim(), address.trim());
+        if label.is_empty() || label.chars().count() > 40 {
+            bail!("Give the place a name of up to 40 letters");
+        }
+        if self.targets()?.iter().any(|t| t.label.eq_ignore_ascii_case(label)) {
+            bail!("There is a place called {label} already");
+        }
+        let digits: String = address.chars().filter(char::is_ascii_digit).collect();
+        let number = address.starts_with('+') && (7..=15).contains(&digits.len()) && address.chars().all(|c| c.is_ascii_digit() || "+ -().".contains(c));
+        let email = address.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.')) && !address.starts_with('-') && !address.contains(char::is_whitespace);
+        let address = match kind {
+            "whatsapp" if number => format!("{digits}@s.whatsapp.net"),
+            "imessage" if number => format!("+{digits}"),
+            "imessage" if email => address.to_string(),
+            "whatsapp" => bail!("Give the whole number, starting with + and the country code"),
+            "imessage" => bail!("Give a number starting with + and the country code, or an email address"),
+            _ => bail!("Messages can't be forwarded to “{kind}”"),
+        };
+        self.write(|tx| {
+            tx.execute("INSERT INTO targets(kind, label, address) VALUES(?,?,?)", params![kind, label, address])?;
+            Ok(())
+        })
+    }
+    pub fn delete_target(&self, id: i64) -> Result<()> {
+        for account in self.accounts()? {
+            if let Some(rule) = self.rules(&account.id)?.into_iter().find(|r| r.action == "forward" && r.forward_to == id) {
+                bail!("The rule “{}” forwards there. Change or delete it first.", rule.name);
+            }
+        }
+        self.write(|tx| {
+            tx.execute("DELETE FROM targets WHERE id=?", [id])?;
+            Ok(())
+        })
+    }
+    pub fn delete_rule(&self, account: &str, id: i64) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM rules WHERE account=? AND id=?", params![account, id])?;
+            Ok(())
+        })?;
+        self.sweep_pictures()
+    }
+    /// Deletes the pictures no rule sends any more.
+    pub fn sweep_pictures(&self) -> Result<()> {
+        let mut kept = Vec::new();
+        for account in self.accounts()? {
+            kept.extend(self.rules(&account.id)?.into_iter().map(|r| r.file));
+        }
+        for file in std::fs::read_dir(self.home.join("pictures"))?.flatten() {
+            if !kept.iter().any(|k| Path::new(k) == file.path()) {
+                std::fs::remove_file(file.path())?;
+            }
+        }
+        Ok(())
+    }
+    /// Notes that a rule takes on a message, before it does anything. Nothing if
+    /// it did so before.
+    pub fn claim(&self, rule: &Rule, m: &Message) -> Result<Option<i64>> {
+        self.write(|tx| {
+            let added = tx.execute(
+                "INSERT INTO runs(rule, name, action, account, chat, id, at) VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                params![rule.id, rule.name, rule.action, m.account, m.chat, m.id, now()],
+            )?;
+            Ok((added > 0).then(|| tx.last_insert_rowid()))
+        })
+    }
+    pub fn finish_run(&self, run: i64, state: &str, why: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE runs SET state=?, why=? WHERE run=?", params![state, why, run])?;
+            Ok(())
+        })
+    }
+    /// What was still waiting when the program ended isn't tried again.
+    pub fn settle_runs(&self) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("UPDATE runs SET state='unsure', why='KDCode closed before this was finished' WHERE state='waiting'", [])?;
+            Ok(())
+        })
+    }
+    pub fn runs(&self, account: &str, limit: i64) -> Result<Vec<Run>> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT name, action, chat, at, state, why FROM runs WHERE account=? ORDER BY run DESC LIMIT ?")?;
+        let rows = query.query_map(params![account, limit], |r| Ok(Run { name: r.get(0)?, action: r.get(1)?, chat: r.get(2)?, at: r.get(3)?, state: r.get(4)?, why: r.get(5)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Whether a chat got an automatic reply since then. One the user stopped
+    /// counts, so the next message doesn't start it again.
+    pub fn replied(&self, account: &str, chat: &str, since: i64, test: bool) -> Result<bool> {
+        Ok(self.db().query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE account=? AND chat=? AND action='reply' AND at>=?
+             AND (state IN ('waiting','sent','unsure','stopped') OR (? AND state='test')))",
+            params![account, chat, since, test],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn runs_since(&self, account: &str, action: &str, since: i64) -> Result<i64> {
+        Ok(self.db().query_row(
+            "SELECT count(*) FROM runs WHERE account=? AND action=? AND at>=? AND state IN ('waiting','sent','unsure')",
+            params![account, action, since],
+            |r| r.get(0),
+        )?)
+    }
+    /// Whether the user wrote in a chat since then, on any device.
+    pub fn wrote(&self, account: &str, chat: &str, since: i64) -> Result<bool> {
+        let db = self.db();
+        let chat = canonical(&db, account, chat)?;
+        Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE account=? AND chat=? AND from_me=1 AND ts>=?)", params![account, chat, since], |r| r.get(0))?)
+    }
+    /// Someone's name in the user's address book.
+    pub fn saved_name(&self, account: &str, jid: &str) -> Result<Option<String>> {
+        let db = self.db();
+        let jid = canonical(&db, account, jid)?;
+        Ok(db.query_row("SELECT name FROM people WHERE account=? AND jid=? AND name<>''", params![account, jid], |r| r.get(0)).optional()?)
+    }
 }
 
 fn list(items: &[String]) -> String {
@@ -775,7 +990,7 @@ fn join(tx: &Transaction, account: &str, lid: &str, pn: &str) -> Result<()> {
     if known == 0 {
         return Ok(());
     }
-    for (table, column) in [("messages", "chat"), ("messages", "sender"), ("reactions", "chat"), ("reactions", "sender"), ("gone", "chat")] {
+    for (table, column) in [("messages", "chat"), ("messages", "sender"), ("reactions", "chat"), ("reactions", "sender"), ("gone", "chat"), ("runs", "chat")] {
         tx.execute(&format!("UPDATE OR IGNORE {table} SET {column}=? WHERE account=? AND {column}=?"), params![pn, account, lid])?;
         // What is left is here twice.
         tx.execute(&format!("DELETE FROM {table} WHERE account=? AND {column}=?"), params![account, lid])?;

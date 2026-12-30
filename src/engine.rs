@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use whatsapp_rust::client::Client;
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::media;
@@ -56,6 +56,8 @@ pub struct Engine {
     pub store: Arc<Store>,
     lines: tokio::sync::Mutex<HashMap<String, Arc<Line>>>,
     linking: Mutex<HashMap<String, Linking>>,
+    arrived: mpsc::UnboundedSender<Vec<Message>>,
+    arrivals: Mutex<Option<mpsc::UnboundedReceiver<Vec<Message>>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,7 +79,13 @@ pub struct Letter {
 
 impl Engine {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
-        Arc::new(Self { store, lines: Default::default(), linking: Default::default() })
+        let (arrived, arrivals) = mpsc::unbounded_channel();
+        Arc::new(Self { store, lines: Default::default(), linking: Default::default(), arrived, arrivals: Mutex::new(Some(arrivals)) })
+    }
+
+    /// New messages, once they are stored. There is one listener.
+    pub fn arrivals(&self) -> Option<mpsc::UnboundedReceiver<Vec<Message>>> {
+        lock(&self.arrivals).take()
     }
 
     /// Connects the accounts that are always on, and tidies up now and then.
@@ -159,7 +167,7 @@ impl Engine {
         let path = folder.join("session.db");
         let backend = SqliteStore::open(path.to_str().context("the data folder has an unusual name")?).await.map_err(|e| anyhow!("can't open the sign-in: {e}"))?;
         let (tell, state) = watch::channel(State::default());
-        let inbox = Inbox { store: self.store.clone(), account: account.id.clone() };
+        let inbox = Inbox { store: self.store.clone(), account: account.id.clone(), arrived: self.arrived.clone() };
         let (queue, events) = std::sync::mpsc::channel::<Arc<Event>>();
         let ears = Ears { engine: Arc::downgrade(self), account: account.id.clone(), tell, queue: Mutex::new(queue) };
         let mut bot = Bot::builder()
@@ -492,6 +500,7 @@ fn fill(row: &mut Message, said: content::Said) {
 struct Inbox {
     store: Arc<Store>,
     account: String,
+    arrived: mpsc::UnboundedSender<Vec<Message>>,
 }
 
 /// Statuses and channels are not messages to the user.
@@ -572,6 +581,7 @@ impl Inbox {
             }
         }
         self.announce(&fresh);
+        let _ = self.arrived.send(fresh);
         Ok(())
     }
 
@@ -608,7 +618,7 @@ impl InboundDurabilityHook for Inbox {
     }
 }
 
-fn notify(title: &str, text: &str) {
+pub fn notify(title: &str, text: &str) {
     // The words are arguments, not part of the script.
     #[cfg(target_os = "macos")]
     let child = std::process::Command::new("/usr/bin/osascript")

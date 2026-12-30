@@ -52,6 +52,7 @@
   .qr { width: 232px; height: 232px; padding: 8px; border-radius: var(--control); background: #fff; }
   .code { font: 600 22px/1.4 var(--font-mono, monospace); letter-spacing: .12em; }
   .quote { padding-left: 10px; border-left: 2px solid var(--line); color: var(--muted-foreground); }
+  .runs { display: grid; gap: 6px; padding-top: 8px; }
   .chats { max-height: 240px; overflow-y: auto; display: grid; gap: 2px; }
   .chats label { display: flex; gap: 8px; align-items: center; padding: 3px 0; }
 </style>
@@ -62,6 +63,10 @@
   <p id="word" role="status" hidden></p>
   <section id="outgoing" hidden><h2>Sending</h2><div></div></section>
   <section id="drafts" hidden><h2>Drafts from agents</h2><div></div></section>
+  <section id="automation" hidden><h2>Rules <span class="beta">Beta</span></h2><div></div></section>
+  <section id="rule" hidden></section>
+  <section id="targets" hidden><h2>Forward to</h2><div></div></section>
+  <section id="target" hidden></section>
   <section id="accounts" hidden><h2>Accounts</h2><div></div></section>
   <section id="add"></section>
   <p class="soft" id="foot"></p>
@@ -144,7 +149,7 @@ const STATES = { waiting: "Sending in a few seconds", sending: "Sending", sent: 
 function outgoing(o) {
   return el("div", { className: "item" },
     el("div", { className: "line" },
-      el("div", { className: "grow" }, el("h3", { textContent: "To " + o.to }), el("div", { className: "soft", textContent: STATES[o.state] })),
+      el("div", { className: "grow" }, el("h3", { textContent: "To " + o.to }), el("div", { className: "soft", textContent: (o.by_rule ? "From a rule. " : "") + (o.by_rule && o.state === "waiting" ? "Sending within 30 seconds" : STATES[o.state]) })),
       o.state === "waiting" && el("button", { type: "button", textContent: "Stop", onclick: (e) => act("stop", { id: o.id }, e.target) })),
     el("div", { className: "words", textContent: o.text }),
     o.problem && el("div", { role: "alert", textContent: o.problem }));
@@ -227,6 +232,137 @@ function account(a) {
       sure("Remove account", "Sign out and delete its messages here?", (b) => act("remove", { account: a.id }, b))));
 }
 
+const MODES = { off: "Off", test: "Test, sends nothing", on: "On" };
+const RUNS = { waiting: "Waiting to send", sent: "Sent", done: "Told you", test: "Test: would have acted", skipped: "Skipped", stopped: "You stopped it", failed: "Failed", unsure: "Unclear" };
+function select(label, options, value) {
+  const node = el("select", { className: "field", "aria-label": label }, Object.entries(options).map(([v, t]) => el("option", { value: v, textContent: t })));
+  node.value = value;
+  return node;
+}
+function row(label, about, control) {
+  return el("div", { className: "set" }, el("div", {}, el("span", { textContent: label }), about && el("small", { textContent: about })), control);
+}
+function about(r) {
+  const who = r.who === "contacts" ? "Saved contacts" : r.chats.length === 1 ? "1 chosen chat" : r.chats.length + " chosen chats";
+  const when = r.when === "away" ? "while away" : r.when === "hours" ? `${r.from} to ${r.to}` : "always";
+  const what = { any: "any message", text: "text", voice: "voice messages", media: "pictures and files" }[r.kind];
+  const place = r.action === "forward" && "to " + ((state.targets.find((t) => t.id === r.forward_to) || {}).label || "a place that is gone");
+  return [who, what, r.find !== "any" && `with “${r.pattern}”`, when, place, r.file_name && r.action === "reply" && "with " + r.file_name, r.by_agent && "made by an agent"].filter(Boolean).join(", ");
+}
+const DOES = { reply: "Reply", forward: "Forward", notify: "Notify" };
+const KINDS = { whatsapp: "WhatsApp", imessage: "iMessage" };
+function target(t) {
+  return el("div", { className: "item" }, el("div", { className: "line" },
+    el("div", { className: "grow" }, el("h3", { textContent: t.label }), el("div", { className: "soft words", textContent: `${KINDS[t.kind]}, ${t.address}` })),
+    t.kind === "imessage" && el("button", { type: "button", textContent: "Send a test", onclick: (e) => act("try_target", { id: t.id }, e.target) }),
+    sure("Remove", "Remove this place?", (b) => act("delete_target", { id: t.id }, b))));
+}
+function addingTarget() {
+  const kind = select("App", state.mac ? KINDS : { whatsapp: KINDS.whatsapp }, "whatsapp");
+  const label = el("input", { className: "field", maxLength: 40, placeholder: "My other phone", "aria-label": "Name of the place" });
+  const address = el("input", { className: "field", "aria-label": "Number or address" });
+  const hint = () => { address.placeholder = kind.value === "imessage" ? "+1 555 000 1234 or email" : "+1 555 000 1234"; };
+  kind.addEventListener("change", hint);
+  hint();
+  const add = el("button", { type: "button", className: "main", textContent: "Add", onclick: async (e) => {
+    if (await act("add_target", { kind: kind.value, label: label.value.trim() || label.placeholder, address: address.value }, e.target) !== null) { label.value = ""; address.value = ""; form.open = false; }
+  } });
+  address.addEventListener("keydown", enter(add));
+  const form = el("details", {}, el("summary", { textContent: "Add a place to forward to" }), el("div", { className: "item" },
+    el("p", { className: "soft", textContent: "Only add your own. Rules, also those agents make, can forward messages here and nowhere else." }),
+    row("App", "", kind), row("Name", "", label), row("Number or address", "", address), el("div", { className: "line" }, add)));
+  $("target").append(form);
+}
+
+function automation(a) {
+  const mode = select("Rules", MODES, a.mode);
+  const agree = el("input", { type: "checkbox" });
+  const start = el("button", { type: "button", className: "main", textContent: "Switch on", disabled: true,
+    onclick: (e) => act("rules_mode", { account: a.id, mode: "on", accepted: state.rules_terms }, e.target) });
+  agree.addEventListener("change", () => { start.disabled = !agree.checked; });
+  const warning = el("div", { className: "warn", hidden: true },
+    el("h3", { textContent: "Automatic messages can get your number banned" }),
+    el("p", { textContent: "WhatsApp's terms forbid automatic messages, also for personal use. Replies go out as you, without you seeing them first. Agents can add rules too. Their replies start by themselves only if agents may send from this account." }),
+    el("label", { className: "check" }, agree, el("span", { textContent: "I understand, and I take this risk for this number." })),
+    el("div", { className: "line" }, start));
+  mode.addEventListener("change", async () => {
+    warning.hidden = !(mode.value === "on" && !a.accepted);
+    if (warning.hidden && await act("rules_mode", { account: a.id, mode: mode.value }) === null) mode.value = a.mode;
+  });
+  const away = el("input", { type: "checkbox", checked: a.away, onchange: (e) => act("away", { account: a.id, away: e.target.checked }) });
+  return el("div", { className: "item" },
+    el("div", { className: "line" }, el("h3", { className: "grow", textContent: a.label }), el("label", { className: "check" }, away, el("span", { textContent: "I'm away" }))),
+    row("Rules", "They work while KDCode is open and this computer is awake.", mode),
+    warning,
+    a.mode !== "off" && !a.always && el("div", { className: "line" }, el("div", { className: "grow", role: "alert", textContent: "Rules need the background connection to be on always." }),
+      el("button", { type: "button", textContent: "Keep it on", onclick: (e) => act("set", { account: a.id, key: "background", value: "always" }, e.target) })),
+    a.rules.map((r) => el("div", { className: "line" },
+      el("input", { type: "checkbox", checked: r.on, "aria-label": "Use the rule " + r.name, onchange: (e) => act("save_rule", { account: a.id, rule: { ...r, on: e.target.checked } }) }),
+      el("div", { className: "grow" }, el("div", { className: "words", textContent: `${DOES[r.action]}: ${r.name}` }), el("div", { className: "soft words", textContent: about(r) })),
+      el("button", { type: "button", className: "quiet", textContent: "Edit", onclick: () => editRule(a.id, r) }),
+      sure("Delete", "Delete this rule?", (b) => act("delete_rule", { account: a.id, id: r.id }, b)))),
+    el("div", { className: "line" }, el("button", { type: "button", textContent: "New rule", onclick: () => editRule(a.id) })),
+    a.runs.length > 0 && el("details", {}, el("summary", { textContent: "What rules did" }), el("div", { className: "runs" },
+      a.runs.map((r) => el("div", {}, el("div", { className: "words", textContent: `${r.to || "Unknown chat"}: ${RUNS[r.state]}` }), el("div", { className: "soft words", textContent: [r.at, r.rule, r.why].filter(Boolean).join(", ") }))))));
+}
+
+const NEW = { id: 0, on: true, name: "", who: "contacts", chats: [], kind: "any", find: "any", pattern: "", when: "away", from: "22:00", to: "08:00", action: "reply", text: "", pause: 12, forward_to: 0, file: "", file_name: "" };
+/* Stands apart from the list, which is drawn again whenever a rule does something. */
+async function editRule(account, old) {
+  const r = { ...NEW, ...old };
+  const name = el("input", { className: "field", maxLength: 60, value: r.name, placeholder: "Away reply", "aria-label": "Name" });
+  const action = select("Do", { reply: "Reply", forward: "Forward it", notify: "Notify me" }, r.action);
+  const place = select("Forward to", Object.fromEntries(state.targets.map((t) => [t.id, `${t.label} (${KINDS[t.kind]})`])), r.forward_to || (state.targets[0] || {}).id);
+  const who = select("From", { contacts: "Any saved contact", chosen: "Chats I choose" }, r.who);
+  const kind = select("Kind of message", { any: "Any", text: "Text", voice: "Voice message", media: "Picture, video or file" }, r.kind);
+  const find = select("Containing", { any: "Anything", words: "One of these words", regex: "A pattern (regex)" }, r.find);
+  const pattern = el("input", { className: "field", value: r.pattern, "aria-label": "Words or pattern" });
+  const when = select("When", {}, "");
+  const from = el("input", { className: "field grow", type: "time", value: r.from || NEW.from, "aria-label": "From" });
+  const to = el("input", { className: "field grow", type: "time", value: r.to || NEW.to, "aria-label": "Until" });
+  const text = el("textarea", { className: "field", maxLength: 1000, value: r.text, placeholder: "Hi {name}, I'm away and will reply tomorrow.", "aria-label": "Reply" });
+  const pause = select("Pause", { 1: "1 hour", 4: "4 hours", 12: "12 hours", 24: "1 day", 168: "7 days" }, r.pause || NEW.pause);
+  const picked = new Set(r.chats);
+  const box = el("div", { className: "chats" });
+  const search = el("input", { className: "field", type: "search", placeholder: "Find a chat", "aria-label": "Find a chat" });
+  let chats = [];
+  const draw = () => box.replaceChildren(...chats
+    .filter((c) => c.name.toLowerCase().includes(search.value.trim().toLowerCase()))
+    .sort((x, y) => picked.has(y.jid) - picked.has(x.jid)).slice(0, 100)
+    .map((c) => el("label", {}, el("input", { type: "checkbox", checked: picked.has(c.jid), onchange: (e) => { if (e.target.checked) picked.add(c.jid); else picked.delete(c.jid); } }), el("span", { textContent: c.name + (c.group ? " (group)" : "") }))));
+  search.addEventListener("input", draw);
+  const choosing = el("div", { className: "item" }, el("p", { className: "soft", textContent: "In a group, everyone sees the reply." }), search, box);
+  const looking = row("Words or pattern", "Put commas between words.", pattern);
+  const hours = row("Hours", "This computer's time. May go past midnight.", el("div", { className: "line" }, from, to));
+  const replying = [el("div", {}, el("p", { textContent: "Reply" }), text, el("small", { className: "soft", textContent: "{name} becomes the first word of their name in your contacts." })), r.file_name ? el("p", { className: "soft words", textContent: `Sent with ${r.file_name}. Ask an agent to change the picture.` }) : el("span"), row("Then pause for", "Before the same chat gets another reply.", pause)];
+  const forwarding = row("Forward to", state.targets.length ? "" : "First add a place under “Forward to”.", place);
+  const fit = () => {
+    const reply = action.value === "reply", was = when.value || r.when;
+    const options = { away: "While I'm away", hours: "During set hours", ...(reply ? {} : { always: "Always" }) };
+    when.replaceChildren(...Object.entries(options).map(([value, t]) => el("option", { value, textContent: t })));
+    when.value = was in options ? was : "away";
+    forwarding.hidden = action.value !== "forward";
+    choosing.hidden = who.value !== "chosen";
+    looking.hidden = find.value === "any";
+    hours.hidden = when.value !== "hours";
+    for (const node of replying) node.hidden = !reply;
+  };
+  for (const node of [action, who, find, when]) node.addEventListener("change", fit);
+  const close = () => { $("rule").hidden = true; $("rule").replaceChildren(); };
+  const save = el("button", { type: "button", className: "main", textContent: "Save rule", onclick: async (e) => {
+    const rule = { id: r.id, on: r.on, name: name.value.trim() || name.placeholder, who: who.value, chats: [...picked], kind: kind.value, find: find.value, pattern: pattern.value,
+      when: when.value, from: from.value, to: to.value, action: action.value, text: text.value.trim(), pause: Number(pause.value), forward_to: action.value === "forward" ? Number(place.value) : 0, file: r.file, file_name: r.file_name };
+    if (await act("save_rule", { account, rule }, e.target) !== null) close();
+  } });
+  fit();
+  $("rule").replaceChildren(el("h2", { textContent: r.id ? "Change rule" : "New rule" }), el("div", { className: "item" },
+    row("Name", "", name), row("Do", "", action), forwarding, row("When a message comes from", "", who), choosing, row("Kind of message", "", kind), row("Containing", "", find), looking,
+    row("When", "", when), hours, replying, el("div", { className: "line" }, save, el("button", { type: "button", className: "quiet", textContent: "Cancel", onclick: close }))));
+  $("rule").hidden = false;
+  name.focus();
+  try { chats = (await kd.call("tab", { chats: account })).chats; draw(); } catch (e) { say(e.message, true); }
+}
+
 const RISKS = [
   "WhatsApp may warn, suspend or permanently ban your number. Nobody here can undo that. Don't use a number you can't afford to lose.",
   "Messages an agent reads are sent to its AI provider, including what other people wrote to you.",
@@ -267,6 +403,10 @@ function show() {
   if (!state) return;
   keep($("outgoing").lastElementChild, state.outgoing, outgoing);
   keep($("drafts").lastElementChild, state.drafts, draft);
+  keep($("automation").lastElementChild, state.automation, automation);
+  keep($("targets").lastElementChild, state.targets, target);
+  if (!$("target").firstChild) addingTarget();
+  $("target").hidden = !state.automation.length;
   keep($("accounts").lastElementChild, state.accounts, account);
   showAdding = showAdding || adding();
   showAdding();

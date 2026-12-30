@@ -2,7 +2,7 @@
   "manifestVersion": 1,
   "id": "whatsapp",
   "name": "WhatsApp (unofficial)",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Read, search and send WhatsApp messages from one or more accounts. Not made or approved by WhatsApp, and WhatsApp may ban numbers that use it. It does nothing until you accept that risk for a number.",
   "category": "communication",
   "enabledByDefault": false,
